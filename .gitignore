@@ -1,0 +1,9 @@
+.env
+data/
+node_modules/
+*.jsonl
+*.log
+.DS_Store
+tripwire/tripwire
+tripwire/bin/
+coverage/

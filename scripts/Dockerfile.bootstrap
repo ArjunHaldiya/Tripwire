@@ -1,0 +1,3 @@
+# Tiny image that runs scripts/bootstrap.sh inside the compose network (bash, curl, jq, psql).
+FROM alpine:3.20
+RUN apk add --no-cache bash curl jq postgresql15-client

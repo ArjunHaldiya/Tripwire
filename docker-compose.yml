@@ -1,0 +1,186 @@
+# Tripwire stack. `docker compose up -d --build` is the only command needed.
+#
+# How the keys reach the app containers (no .env rewriting, no extra step):
+#   The Flagsmith environment key and the Admin API token are FIXED, not generated.
+#   The `bootstrap` one-shot service creates the environment with that exact api_key and
+#   pins the admin user's token to that exact value (see scripts/bootstrap.sh). Every
+#   service reads the same ${VAR:-default} values, so they all agree before anything is
+#   created. demo-app / traffic / tripwire wait for `bootstrap` to finish successfully.
+#   Override the defaults in .env (see .env.example) if you like. This is a local demo
+#   stack: the defaults are public, do not reuse them anywhere real.
+#
+# Flagsmith is the official self-hosted image, pinned. Every image here is multi-arch and runs
+# natively on arm64 (Apple Silicon); no platform: overrides are needed.
+
+x-flagsmith-env: &flagsmith-env
+  DATABASE_URL: postgresql://postgres:password@postgres:5432/flagsmith
+  USE_POSTGRES_FOR_ANALYTICS: "true"
+  ENVIRONMENT: production
+  DJANGO_ALLOWED_HOSTS: "*"
+  FLAGSMITH_DOMAIN: localhost:8000
+  DJANGO_SECRET_KEY: tripwire-demo-secret-change-me
+  WAREHOUSE_CREDENTIALS_SECRET: tripwire-demo-secret-change-me
+  TASK_RUN_METHOD: TASK_PROCESSOR
+  # Lets us try Experimentation by storing SDK events in the Postgres above.
+  EXPERIMENTATION_ENABLED: "true"
+
+x-flagsmith-image: &flagsmith-image docker.flagsmith.com/flagsmith/flagsmith:2.295.2
+
+services:
+  postgres:
+    image: postgres:15.5-alpine
+    restart: unless-stopped
+    mem_limit: 256m
+    environment:
+      POSTGRES_PASSWORD: password
+      POSTGRES_DB: flagsmith
+    volumes:
+      - pgdata:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -d flagsmith -U postgres"]
+      interval: 2s
+      timeout: 2s
+      retries: 20
+      start_period: 10s
+
+  migrate-db:
+    image: *flagsmith-image
+    command: migrate
+    mem_limit: 512m
+    environment:
+      <<: *flagsmith-env
+    healthcheck:
+      disable: true
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  flagsmith:
+    image: *flagsmith-image
+    command: serve
+    restart: unless-stopped
+    mem_limit: 1g
+    environment:
+      <<: *flagsmith-env
+    ports:
+      - "8000:8000"
+    healthcheck:
+      # The API briefly serves the SPA HTML while starting; /health/readiness is JSON-only.
+      test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8000/health/readiness', timeout=2)"]
+      interval: 3s
+      timeout: 3s
+      retries: 40
+      start_period: 15s
+    depends_on:
+      migrate-db:
+        condition: service_completed_successfully
+
+  # Needed because TASK_RUN_METHOD=TASK_PROCESSOR (experiment exposure/results refresh jobs).
+  flagsmith-task-processor:
+    image: *flagsmith-image
+    command: run-task-processor
+    restart: unless-stopped
+    mem_limit: 512m
+    environment:
+      <<: *flagsmith-env
+    depends_on:
+      migrate-db:
+        condition: service_completed_successfully
+
+  # One-shot: creates org/project/environment/warehouse/flags/metric/experiment. Idempotent.
+  # Re-run (also restores 50/50 after Tripwire pulled a variant): docker compose run --rm bootstrap
+  bootstrap:
+    build:
+      context: ./scripts
+      dockerfile: Dockerfile.bootstrap
+    restart: "no"
+    mem_limit: 128m
+    environment:
+      FLAGSMITH_URL: http://flagsmith:8000
+      FLAGSMITH_ENV_KEY: ${FLAGSMITH_ENV_KEY:-tripwire-demo-env-key}
+      FLAGSMITH_ADMIN_TOKEN: ${FLAGSMITH_ADMIN_TOKEN:-0123456789abcdef0123456789abcdef01234567}
+      ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@tripwire.local}
+      ADMIN_PASSWORD: ${ADMIN_PASSWORD:-Tripwire-demo-1}
+      PGHOST: postgres
+      PGUSER: postgres
+      PGPASSWORD: password
+      PGDATABASE: flagsmith
+    volumes:
+      - ./scripts/bootstrap.sh:/bootstrap.sh:ro
+    command: ["bash", "/bootstrap.sh"]
+    depends_on:
+      flagsmith:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+
+  demo-app:
+    build: ./demo-app
+    restart: on-failure
+    mem_limit: 192m
+    environment:
+      FLAGSMITH_API_URL: http://flagsmith:8000/api/v1
+      FLAGSMITH_ENV_KEY: ${FLAGSMITH_ENV_KEY:-tripwire-demo-env-key}
+    ports:
+      - "${DEMO_APP_PORT:-3000}:3000"  # host port is overridable if 3000 is taken
+    healthcheck:
+      test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/healthz >/dev/null || exit 1"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 10s
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+
+  prometheus:
+    image: prom/prometheus:v2.55.1
+    restart: unless-stopped
+    mem_limit: 256m
+    command:
+      - --config.file=/etc/prometheus/prometheus.yml
+      - --storage.tsdb.retention.time=3h
+      - --storage.tsdb.path=/prometheus
+    volumes:
+      - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
+      - promdata:/prometheus
+    ports:
+      - "9090:9090"
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/-/ready"]
+      interval: 5s
+      timeout: 3s
+      retries: 20
+      start_period: 5s
+
+  tripwire:
+    build: ./tripwire
+    restart: on-failure
+    mem_limit: 128m
+    command: ["-config", "/app/tripwire.yaml"]
+    environment:
+      FLAGSMITH_ENV_KEY: ${FLAGSMITH_ENV_KEY:-tripwire-demo-env-key}
+      FLAGSMITH_ADMIN_TOKEN: ${FLAGSMITH_ADMIN_TOKEN:-0123456789abcdef0123456789abcdef01234567}
+    volumes:
+      - ./tripwire.yaml:/app/tripwire.yaml:ro
+      - tripwire-data:/data
+    depends_on:
+      bootstrap:
+        condition: service_completed_successfully
+      prometheus:
+        condition: service_healthy
+
+  traffic:
+    build: ./traffic
+    restart: on-failure
+    mem_limit: 128m
+    environment:
+      TARGET_URL: http://demo-app:3000
+    depends_on:
+      demo-app:
+        condition: service_healthy
+
+volumes:
+  pgdata:
+  promdata:
+  tripwire-data:

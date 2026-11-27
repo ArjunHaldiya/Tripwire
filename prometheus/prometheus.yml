@@ -1,0 +1,9 @@
+# Scrapes the demo app's per-variant counters every 5s. Retention (3h) is set in docker-compose.yml.
+global:
+  scrape_interval: 5s
+  evaluation_interval: 15s
+
+scrape_configs:
+  - job_name: demo-app
+    static_configs:
+      - targets: ["demo-app:3000"]

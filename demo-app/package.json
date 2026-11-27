@@ -1,0 +1,16 @@
+{
+  "name": "tripwire-demo-app",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "description": "Checkout demo app: serves a Flagsmith multivariate flag, exposes per-variant Prometheus metrics",
+  "main": "src/server.js",
+  "scripts": { "start": "node src/server.js" },
+  "engines": { "node": ">=20" },
+  "dependencies": {
+    "@flagsmith/nodejs": "^9.5.0",
+    "express": "^5.1.0",
+    "pino": "^10.0.0",
+    "prom-client": "^15.1.3"
+  }
+}
