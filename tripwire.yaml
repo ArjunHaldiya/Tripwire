@@ -9,7 +9,8 @@ flagsmith:
   kill_switch_flag: tripwire_enabled      # boolean flag: turn it OFF in Flagsmith and Tripwire stops acting
 
 interval: 15s                  # how often to check. Two consecutive breaches are needed, so a pull takes ~30-45s
-webhook_url: ""                # optional Slack/Discord-compatible webhook, posted on every breach
+webhook_url: ""                # optional Slack/Discord-compatible webhook, posted on every breach.
+                               # Prefer the TRIPWIRE_WEBHOOK_URL env var (set it in .env): it overrides this key and keeps the URL out of git.
 audit_log: /data/audit.jsonl   # one JSON line per variant per check, with every number used
 
 experiments:

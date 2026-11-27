@@ -17,7 +17,7 @@ x-flagsmith-env: &flagsmith-env
   USE_POSTGRES_FOR_ANALYTICS: "true"
   ENVIRONMENT: production
   DJANGO_ALLOWED_HOSTS: "*"
-  FLAGSMITH_DOMAIN: localhost:8000
+  FLAGSMITH_DOMAIN: localhost:${FLAGSMITH_PORT:-8000}
   DJANGO_SECRET_KEY: tripwire-demo-secret-change-me
   WAREHOUSE_CREDENTIALS_SECRET: tripwire-demo-secret-change-me
   TASK_RUN_METHOD: TASK_PROCESSOR
@@ -63,7 +63,7 @@ services:
     environment:
       <<: *flagsmith-env
     ports:
-      - "8000:8000"
+      - "${FLAGSMITH_PORT:-8000}:8000"
     healthcheck:
       # The API briefly serves the SPA HTML while starting; /health/readiness is JSON-only.
       test: ["CMD", "python", "-c", "import urllib.request as u; u.urlopen('http://localhost:8000/health/readiness', timeout=2)"]
@@ -101,6 +101,7 @@ services:
       FLAGSMITH_ADMIN_TOKEN: ${FLAGSMITH_ADMIN_TOKEN:-0123456789abcdef0123456789abcdef01234567}
       ADMIN_EMAIL: ${ADMIN_EMAIL:-admin@tripwire.local}
       ADMIN_PASSWORD: ${ADMIN_PASSWORD:-Tripwire-demo-1}
+      DASHBOARD_URL: http://localhost:${FLAGSMITH_PORT:-8000}
       PGHOST: postgres
       PGUSER: postgres
       PGPASSWORD: password
@@ -122,7 +123,7 @@ services:
       FLAGSMITH_API_URL: http://flagsmith:8000/api/v1
       FLAGSMITH_ENV_KEY: ${FLAGSMITH_ENV_KEY:-tripwire-demo-env-key}
     ports:
-      - "${DEMO_APP_PORT:-3000}:3000"  # host port is overridable if 3000 is taken
+      - "${DEMO_APP_PORT:-3001}:3000"
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://127.0.0.1:3000/healthz >/dev/null || exit 1"]
       interval: 5s
@@ -145,7 +146,7 @@ services:
       - ./prometheus/prometheus.yml:/etc/prometheus/prometheus.yml:ro
       - promdata:/prometheus
     ports:
-      - "9090:9090"
+      - "${PROMETHEUS_PORT:-9090}:9090"
     healthcheck:
       test: ["CMD", "wget", "-qO-", "http://127.0.0.1:9090/-/ready"]
       interval: 5s
@@ -161,6 +162,7 @@ services:
     environment:
       FLAGSMITH_ENV_KEY: ${FLAGSMITH_ENV_KEY:-tripwire-demo-env-key}
       FLAGSMITH_ADMIN_TOKEN: ${FLAGSMITH_ADMIN_TOKEN:-0123456789abcdef0123456789abcdef01234567}
+      TRIPWIRE_WEBHOOK_URL: ${TRIPWIRE_WEBHOOK_URL:-}
     volumes:
       - ./tripwire.yaml:/app/tripwire.yaml:ro
       - tripwire-data:/data
@@ -176,6 +178,11 @@ services:
     mem_limit: 128m
     environment:
       TARGET_URL: http://demo-app:3000
+      # Optional load knobs; empty means "use the traffic generator's default" (20 RPS, 1000 identities).
+      RPS: ${RPS:-}
+      IDENTITIES: ${IDENTITIES:-}
+      P_PURCHASE_CONTROL: ${P_PURCHASE_CONTROL:-}
+      P_PURCHASE_REDESIGN: ${P_PURCHASE_REDESIGN:-}
     depends_on:
       demo-app:
         condition: service_healthy

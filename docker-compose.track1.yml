@@ -1,0 +1,10 @@
+# Override for the long-running Track 1 experiment (see scripts/track1.sh). Same stack as the demo,
+# minus Tripwire and Prometheus (nothing ever injects errors; it is a pure experiment), restarted
+# automatically after a Docker restart. Ports and load come from env vars set by the script.
+services:
+  postgres:
+    restart: unless-stopped
+  demo-app:
+    restart: unless-stopped
+  traffic:
+    restart: unless-stopped

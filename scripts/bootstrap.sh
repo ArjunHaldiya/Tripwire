@@ -176,4 +176,4 @@ code=$(curl -s -o /dev/null -w '%{http_code}' -X POST "$API/events/" -H 'Content
   -d "{\"events\":[{\"event\":\"bootstrap_check\",\"identifier\":\"bootstrap\",\"timestamp\":$ts}]}")
 [ "$code" = 202 ] || die "events endpoint returned HTTP $code (expected 202)"
 say "events endpoint accepts events (202)"
-say "done. Dashboard: http://localhost:8000  login $EMAIL / $PASSWORD"
+say "done. Dashboard: ${DASHBOARD_URL:-http://localhost:8000}  login $EMAIL / $PASSWORD"

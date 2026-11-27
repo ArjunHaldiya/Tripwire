@@ -103,7 +103,7 @@ Files: `tripwire/internal/flagsmith/` (Admin API client + tests), `tripwire/cmd/
 - Re-run / restore after a pull: `docker compose run --rm bootstrap` (idempotent; resets redesign to 50%, does NOT remove the `tripwire:compromised` tag or the cooldown; restart tripwire to clear cooldown: `docker compose restart tripwire`).
 - Clean slate: `scripts/reset.sh` (down -v).
 - Dashboard login: admin@tripwire.local / Tripwire-demo-1 (ADMIN_EMAIL / ADMIN_PASSWORD).
-- If host port 3000 is taken: `DEMO_APP_PORT=3001 docker compose up -d --build` (container port stays 3000).
+- Host ports are `FLAGSMITH_PORT` (8000), `DEMO_APP_PORT` (3001; container port stays 3000), `PROMETHEUS_PORT` (9090).
 - Verified e2e: traffic ~20 rps, ~50/50 split, events in Flagsmith, injected 40% errors into redesign, Tripwire pulled it to 0% about 45s later (enforce), tagged it. All images multi-arch, native arm64, no platform overrides. Memory at idle: flagsmith ~580MB, task-processor ~285MB, postgres ~95MB, the rest <60MB each.
 - tripwire.yaml header comment still says bootstrap writes keys to .env; it does not (keys are fixed env vars). Lead/tripwire owner may want to reword.
 - Flagsmith API list endpoints are inconsistent: some return `{"results":[...]}`, others (projects, warehouse-connections) a bare array. bootstrap handles both.

@@ -64,6 +64,11 @@ func run(cfgPath string, args []string) error {
 		return restore(ctx, admin, args[1], args[2], args[3])
 	}
 
+	// A webhook URL is effectively a secret, so it can come from the environment
+	// (TRIPWIRE_WEBHOOK_URL, set in the git-ignored .env) instead of the YAML.
+	if v := os.Getenv("TRIPWIRE_WEBHOOK_URL"); v != "" {
+		cfg.WebhookURL = v
+	}
 	notifier, err := notify.New(cfg.AuditLog, cfg.WebhookURL, &http.Client{Timeout: 5 * time.Second})
 	if err != nil {
 		return err
