@@ -153,7 +153,16 @@ Notes on what we learned (more in `NOTES.md`, including a feedback section): onc
 
 <!-- TODO: fill in after the run: hypothesis, variants, split, metric, results screenshots from Flagsmith's Experimentation UI, and explanation. -->
 
-Hypothesis: the redesigned checkout lifts the purchase rate from 10% to 13%. Variants `control` and `redesign`, 50/50 split, metric `purchase` from real SDK events. Traffic is simulated with a known true effect. It runs in a separate Compose project (`scripts/track1.sh`) with Tripwire off.
+Hypothesis: the redesigned checkout lifts the purchase rate from 10% to 13%. Variants `control` and `redesign`, 50/50 split, metric `purchase` from real SDK events. Traffic is simulated with a known true effect. It runs in a separate Compose project with Tripwire off (no errors are ever injected):
+
+```bash
+scripts/track1.sh up         # Flagsmith on :8100, demo app on :3101, 15 RPS over 50,000 identities
+scripts/track1.sh status     # event counts per variant straight from its Postgres
+scripts/track1.sh refresh    # ask Flagsmith to compute results (it rate-limits to once per 5 minutes)
+scripts/track1.sh results    # print the stored results
+```
+
+Results are computed only when `POST /experiments/{id}/results/refresh/` is called; the dashboard's Experimentation tab at <http://localhost:8100> shows them. In our run, with the Flagsmith-database warehouse, the first results appeared within seconds of a refresh, not hours.
 
 ## Track 3: self-hosted Flagsmith, reusable
 
