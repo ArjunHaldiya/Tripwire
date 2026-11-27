@@ -41,7 +41,7 @@ func TestLoadAppliesDefaults(t *testing.T) {
 	}
 	e := cfg.Experiments[0]
 	if cfg.Interval != 15*time.Second || e.Mode != "dry_run" || e.Window != 2*time.Minute ||
-		e.MinSamplesPerVariant != 200 || e.Threshold != 0.95 || e.ConsecutiveChecks != 2 ||
+		e.MinSamplesPerVariant != 200 || e.Threshold != 0.999 || e.ConsecutiveChecks != 3 ||
 		e.Cooldown != 10*time.Minute {
 		t.Fatalf("unexpected defaults: %+v interval=%v", e, cfg.Interval)
 	}

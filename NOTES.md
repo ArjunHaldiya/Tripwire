@@ -138,3 +138,62 @@ The feature-state PUT described above is **not enough** once an experiment is `r
 - **The live split of a running experiment is held by the experiment rollout, not the environment-default feature state.** My earlier "pull verified" check read the default featurestate (0.0) while users were still served redesign. The call that really pulls/restores a variant is `PATCH {api}/environments/{ek}/experiments/{id}/rollout/` with the full body `{"enabled":true,"rollout_percentage":100,"feature_state_value":{"type":"string","value":"control"},"multivariate_feature_state_values":[{"multivariate_feature_option":<opt id>,"percentage_allocation":50}]}`. bootstrap now asserts 50/50 through this PATCH (plus the default featurestate PUT so they agree) on every run, starts the experiment only if it is not already running, and verifies by sampling `GET /identities/?identifier=probe-N` over 60 identities (served split, e.g. control=39 redesign=21). So `docker compose run --rm bootstrap` is a real restore after a Tripwire pull.
 - **MV option `key`.** The SDK only sends `$flag_exposure` when the served option has a `key`. Passing `"key"` in `multivariate_options` at feature creation is accepted but ignored (key stays null), so bootstrap sets it afterwards with `PUT /projects/{pid}/features/{fid}/mv-options/{opt}/` (PATCH 500s). Before the fix: exposures in the table were control 4102, redesign 0. After (about 1 min of traffic): redesign 662, control 5178 (counts are cumulative; redesign only started after the fix).
 - Flagsmith feedback: `key` silently ignored on feature create; PATCH on mv-options 500s; default featurestate and experiment rollout are two separate sources of truth for a running experiment with no hint in the API.
+
+## Latency guardrail notes
+- **What was added:** a second guardrail `slow_requests` on `checkout_redesign`, fed by a new demo-app histogram `app_request_duration_seconds{variant}` (buckets 0.025 ... 5 s, `0.5` is a boundary on purpose). "Errors" = requests slower than 500 ms = `_count - _bucket{le="0.5"}`, "total" = `_count`, so the decision code (`internal/decide`) is unchanged: same Beta posteriors, same threshold. The `Reason`/audit text still says "error rate" in the numbers part (decide.go untouched), but now always starts with the guardrail name, e.g. `slow_requests: P(worse)=1.000, error rate control 0.00% vs variant 46.27%; ...`.
+- **Demo-app API:** `POST /admin/inject?variant=redesign&delay_ms=800&delay_rate=1` delays that fraction of the variant's /checkout requests (errors untouched unless `rate=` is also given); `rate=0.4` alone behaves exactly as before; `/admin/heal` clears both; `/admin/state` has a new `latency` object. Home page has an "Inject latency into redesign" button (800 ms). The histogram observes 200s and 500s.
+- **Loop semantics (`tripwire/cmd/tripwire/loop.go`):** decide.State was already keyed `variant/guardrail`; now (a) a breach on ANY guardrail pulls the variant, (b) after a pull the experiment stops evaluating for that tick (the `variants` list is stale; otherwise the second guardrail would pull again) and cooldown is set for every (variant, guardrail) key, (c) a failing guardrail query is audited (`action: "error"`, `error: ...`) and only skips that guardrail. New tests in `loop_test.go` cover: latency alone pulls, error alone pulls, streaks not shared between guardrails, healthy on both, query error on one does not block the other, cooldown covers both.
+- **Measured on the live stack (20 RPS, 1m window, 15s interval):** latency-only injection (800 ms, no errors) -> redesign pulled after **32 s**, audit line `guardrail: slow_requests`, probe identities served redesign 14/30 -> 0/30. Error-only injection (rate 0.4) -> pulled after **24 s**, audit line `guardrail: error_rate`, 0/30. Both restored with `docker compose run --rm bootstrap` + `docker compose restart tripwire`, back at 14/30 (bootstrap's own 60-identity sample: 39/21).
+- **RPS:** the traffic generator is open-loop with a 200 in-flight cap; 800 ms delay on ~10 req/s of redesign traffic adds only ~8 in-flight requests, so the ~20 RPS holds (during the latency run Prometheus showed ~600 requests per variant per 1m window, i.e. ~10/s each).
+- **Gotcha for the demo/restore:** the guardrail window (1m) still contains the broken requests after `heal`. If you restore the variant and restart Tripwire (which clears the cooldown) inside that minute, Tripwire pulls it again on the stale data (we hit this once). Wait ~1 min after heal before restoring, or do not restart Tripwire (the 10m cooldown then holds).
+- **Prometheus friction:** none blocking. Histogram buckets are cumulative, so "slower than X" is `_count - _bucket{le="X"}`, and `X` must exactly equal a bucket boundary (`le="0.5"`), otherwise the query returns nothing. prom-client: use `histogram.zero({variant})` to pre-create the series.
+
+## E2E notes
+- `scripts/e2e.sh` (+ `docker-compose.e2e.yml`, `.github/workflows/ci.yml`) is the automated proof. It runs an isolated compose project (`tripwire-e2e`, host ports Flagsmith 8200 / demo-app 3201 / Prometheus 9290; refuses to run against `tripwire` or `tripwire-track1`), breaks a variant for real, and asserts the outcome. `--quick` = steps 0+1 only; `KEEP=1` leaves the stack up; scratch files and failure logs go to `.e2e/` (add it to `.gitignore`).
+- Steps: 0 stack sanity (both variants served, metrics, events in Postgres) / 1 pull (probes 40 identities via the Flagsmith identities API until 0 get redesign, tag `tripwire:compromised`, audit breach `pulled:true`, restore) / 2 shared outage (both variants 40% errors, no pull) / 3 kill switch (`tripwire_enabled=false` via Admin API, no pull, log says "kill switch off") / 4 dry run (config copy with `mode: dry_run` mounted through the override file, breach logged, variant still served).
+- Waits are derived from `interval` and `window` in `tripwire.yaml`. Assertions grep the audit log for `"action":"breach"` / `"pulled":true`, so they do not depend on guardrail names or count.
+- Finding: restoring a pulled variant immediately after `heal` makes Tripwire pull it AGAIN about 50s later, because the injected errors are still inside the 1m window and the restored variant has fresh traffic again. This is correct behaviour (the data really shows errors), but for the demo: after `heal`, wait one window (~1 min) before restoring, or restore with the kill switch off. The e2e script waits `window + interval` after healing for exactly this reason.
+- CI cannot be run locally; `.github/workflows/ci.yml` was checked with actionlint (rhysd/actionlint in Docker) and its Go/Node commands were run locally.
+
+## Simulate notes
+
+`tripwire simulate [-sweep] [-json] [-runs N] [-draws N] [-seed N] [-threshold X -consecutive N -window D ...]` replays the real `decide.Evaluate` on simulated traffic (package `tripwire/internal/simulate`, CLI in `cmd/tripwire/simulate.go`). No env vars, Flagsmith or Prometheus needed. Model: 15s steps, Poisson requests per arm per step (10 req/s per arm = the demo's 20 RPS split in two), Binomial errors, SLIDING 1m window (consecutive checks are correlated like production), window full of healthy traffic at t=0, incident starts at t=0, run ends at first pull, 2000 runs/scenario, 2000 Monte Carlo draws/check (production 20000), seed 1. Runtime on an Apple Silicon Mac (10 cores): 16s default, 93s with `-sweep` (1000 runs per sweep cell), 50s at threshold 0.999 (more runs go the full hour).
+
+**Finding: the demo defaults (threshold 0.95, consecutive_checks 2, 1m window) false-pull a healthy variant ~95% of the time within an hour.** Per check, P(worse) >= 0.95 happens ~4.4-5% of the time on identical arms (verified by a test), but checking every 15s on a sliding window is a sequential test with ~240 looks, so it eventually crosses. A shared outage is also pulled in ~95% of runs: P(worse) is ~0.5 on average, yet it wanders. `min_relative_increase` does not help the no-effect case (a significant P already implies a large relative gap at 2% base rate) but does stop shared-outage pulls (0% at 0.5). Raising the threshold and the streak fixes it.
+
+Default settings (0.95 x 2), 2000 runs each:
+
+| scenario | pulled within 1h | pulls/24h | median time to pull | p95 |
+|---|---|---|---|---|
+| no effect (2% vs 2%) | 94.8% | 71.0 | 13m15s | 48m15s |
+| demo effect (1% -> 20%) | 100% | n/a | 30s | 30s |
+| subtle (2% -> 4%) | 100% | n/a | 1m15s | 3m15s |
+| shared outage (both 40%) | 95.3% | 73.4 | 13m15s | 46m30s |
+
+Recommended settings (threshold 0.999, consecutive_checks 3), 2000 runs each:
+
+| scenario | pulled within 1h | pulls/24h | median | p95 |
+|---|---|---|---|---|
+| no effect | 1.0% | 0.24 | 33m0s | 54m0s |
+| demo effect | 100% | n/a | 45s | 45s |
+| subtle | 99.8% | n/a | 7m45s | 31m15s |
+| shared outage | 1.8% | 0.45 | 34m15s | 58m15s |
+
+Sweep (no-effect false-pull rate within 1h; demo effect detection; 1000 runs per cell, all demo medians are consecutive_checks x 15s):
+
+| threshold | consec | false pulls/hour | pulls/24h | demo detected | demo median |
+|---|---|---|---|---|---|
+| 0.90 | 1 | 100.0% | inf | 100% | 15s |
+| 0.90 | 2 | 99.7% | 139.4 | 100% | 30s |
+| 0.90 | 3 | 96.0% | 77.3 | 100% | 45s |
+| 0.95 | 1 | 99.8% | 149.2 | 100% | 15s |
+| 0.95 | 2 | 94.6% | 70.1 | 100% | 30s |
+| 0.95 | 3 | 74.0% | 32.3 | 100% | 45s |
+| 0.99 | 1 | 78.1% | 36.5 | 100% | 15s |
+| 0.99 | 2 | 37.5% | 11.3 | 100% | 30s |
+| 0.99 | 3 | 13.1% | 3.4 | 100% | 45s |
+| 0.999 | 1 | 22.1% | 6.0 | 100% | 15s |
+| 0.999 | 2 | 4.0% | 1.0 | 100% | 30s |
+| 0.999 | 3 | 1.0% | 0.24 | 100% | 45s |
+
+Other points: 0.999 x 4 gave 0.0% false pulls but the demo pull takes 1m (borderline vs the 60s goal) and a subtle 2%->4% effect takes ~12m median. A 2m window at 0.999 x 3 gave 2.9% false pulls (no gain). Tests (`go test ./... -race`) assert the recommended settings: false pulls < 5%/h (observed 3.3% at 1000 draws, 150 runs), demo effect >95% detected with median < 2m (45s), shared outage < 5% (0.7%), plus a single-check calibration test (4.4% at threshold 0.95, theory ~5%) and sampler moment checks. Caveats: constant independent error rates, Poisson traffic, Monte Carlo draws reduced to 2000; real traffic is burstier so false pulls will be higher than shown. Sweep `pulls/24h` is a constant-hazard conversion of the within-horizon rate and is a lower bound when rate is near 100%.

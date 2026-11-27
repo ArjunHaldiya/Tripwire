@@ -131,3 +131,134 @@ func TestPullFailureRetriesNextTick(t *testing.T) {
 		t.Fatalf("failed pull should be audited with the error:\n%s", b)
 	}
 }
+
+// --- Multi-guardrail semantics: error_rate + slow_requests ---------------------------------------
+
+// scriptedSource returns counts per "guardrail/variant", or an error for guardrails in failing.
+// Unlisted keys are healthy (5/500). The test mutates it between ticks.
+type scriptedSource struct {
+	counts  map[string]decide.Counts
+	failing map[string]bool // guardrail name -> query errors
+}
+
+func (s *scriptedSource) Query(_ context.Context, g config.Guardrail, variant string, _ time.Duration) (decide.Counts, error) {
+	if s.failing[g.Name] {
+		return decide.Counts{}, errors.New("prometheus down")
+	}
+	if c, ok := s.counts[g.Name+"/"+variant]; ok {
+		return c, nil
+	}
+	return decide.Counts{Errors: 5, Total: 500}, nil
+}
+
+var (
+	healthy = decide.Counts{Errors: 5, Total: 500}
+	broken  = decide.Counts{Errors: 200, Total: 500}
+)
+
+// twoGuardrailLoop is newTestLoop with both guardrails and a scripted source.
+func twoGuardrailLoop(t *testing.T, a *fakeAdmin) (*loop, *scriptedSource, string) {
+	t.Helper()
+	l, audit := newTestLoop(t, "enforce", true, a)
+	l.cfg.Experiments[0].Guardrails = []config.Guardrail{{Name: "error_rate"}, {Name: "slow_requests"}}
+	src := &scriptedSource{counts: map[string]decide.Counts{}, failing: map[string]bool{}}
+	l.src = src
+	return l, src, audit
+}
+
+func ticks(l *loop, n int) {
+	for i := 0; i < n; i++ {
+		l.tick(context.Background())
+	}
+}
+
+func TestLatencyBreachAlonePulls(t *testing.T) {
+	a := &fakeAdmin{alloc: 50}
+	l, src, audit := twoGuardrailLoop(t, a)
+	src.counts["slow_requests/redesign"] = broken
+	ticks(l, 2)
+	if a.pulled != 1 || a.tagged != 1 {
+		t.Fatalf("pulled=%d tagged=%d, want 1/1", a.pulled, a.tagged)
+	}
+	b, _ := os.ReadFile(audit)
+	if !strings.Contains(string(b), `"guardrail":"slow_requests"`) || !strings.Contains(string(b), `slow_requests: P(worse)=`) ||
+		!strings.Contains(string(b), `"pulled":true`) {
+		t.Fatalf("audit should name slow_requests as the breaching guardrail:\n%s", b)
+	}
+}
+
+func TestErrorBreachAlonePulls(t *testing.T) {
+	a := &fakeAdmin{alloc: 50}
+	l, src, audit := twoGuardrailLoop(t, a)
+	src.counts["error_rate/redesign"] = broken
+	ticks(l, 2)
+	if a.pulled != 1 {
+		t.Fatalf("pulled=%d, want 1", a.pulled)
+	}
+	b, _ := os.ReadFile(audit)
+	for _, line := range strings.Split(string(b), "\n") {
+		if strings.Contains(line, `"pulled":true`) && !strings.Contains(line, `"guardrail":"error_rate"`) {
+			t.Fatalf("the pull should be attributed to error_rate:\n%s", line)
+		}
+	}
+}
+
+// Streaks are per (variant, guardrail): one breach on each guardrail must NOT add up to two.
+func TestStreakNotSharedBetweenGuardrails(t *testing.T) {
+	a := &fakeAdmin{alloc: 50}
+	l, src, _ := twoGuardrailLoop(t, a)
+	src.counts["error_rate/redesign"] = broken // tick 1: error_rate breaches (1 of 2)
+	ticks(l, 1)
+	delete(src.counts, "error_rate/redesign")
+	src.counts["slow_requests/redesign"] = broken // tick 2: only slow_requests breaches (its 1 of 2)
+	ticks(l, 1)
+	if a.pulled != 0 {
+		t.Fatal("a streak built on error_rate was continued by slow_requests")
+	}
+	ticks(l, 1) // slow_requests breaches a second time in a row: now it pulls
+	if a.pulled != 1 {
+		t.Fatalf("pulled=%d, want 1 after two consecutive slow_requests breaches", a.pulled)
+	}
+}
+
+func TestHealthyOnBothGuardrailsNeverPulls(t *testing.T) {
+	a := &fakeAdmin{alloc: 50}
+	l, _, audit := twoGuardrailLoop(t, a)
+	ticks(l, 4)
+	if a.pulled != 0 {
+		t.Fatal("pulled a healthy variant")
+	}
+	// 2 guardrails x 4 ticks, one audit line each.
+	if b, _ := os.ReadFile(audit); strings.Count(string(b), "\n") != 8 {
+		t.Fatalf("want 8 audit lines:\n%s", b)
+	}
+}
+
+func TestOneGuardrailQueryErrorDoesNotBlockTheOther(t *testing.T) {
+	a := &fakeAdmin{alloc: 50}
+	l, src, audit := twoGuardrailLoop(t, a)
+	src.failing["error_rate"] = true
+	src.counts["slow_requests/redesign"] = broken
+	ticks(l, 2)
+	if a.pulled != 1 {
+		t.Fatalf("pulled=%d: slow_requests must still pull while error_rate queries fail", a.pulled)
+	}
+	b, _ := os.ReadFile(audit)
+	if !strings.Contains(string(b), `"action":"error"`) || !strings.Contains(string(b), `"error":"prometheus down"`) {
+		t.Fatalf("query failure should be audited:\n%s", b)
+	}
+}
+
+// After a pull the whole experiment cools down; the other guardrail must not pull again.
+func TestPullStartsCooldownForAllGuardrails(t *testing.T) {
+	a := &fakeAdmin{alloc: 50}
+	l, src, _ := twoGuardrailLoop(t, a)
+	src.counts["error_rate/redesign"] = broken
+	src.counts["slow_requests/redesign"] = broken
+	ticks(l, 2)
+	a.alloc = 50 // someone restored the variant while still in cooldown
+	ticks(l, 3)
+	if a.pulled != 1 {
+		t.Fatalf("pulled=%d, want exactly 1 (cooldown covers both guardrails)", a.pulled)
+	}
+}

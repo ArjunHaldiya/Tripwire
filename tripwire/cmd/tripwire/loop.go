@@ -67,10 +67,12 @@ func (l *loop) checkExperiment(ctx context.Context, e config.Experiment) {
 	}
 	st := l.states[e.Flag]
 
+	// Every guardrail is evaluated independently (own streak per variant/guardrail). A breach on ANY
+	// of them pulls the variant. A failing query only skips that guardrail, never the others.
 	for _, g := range e.Guardrails {
 		control, err := l.src.Query(ctx, g, e.Control, e.Window)
 		if err != nil {
-			slog.Error("guardrail query failed", "flag", e.Flag, "guardrail", g.Name, "variant", e.Control, "error", err)
+			l.queryFailed(e, g, e.Control, err)
 			continue
 		}
 		for _, v := range variants {
@@ -85,20 +87,46 @@ func (l *loop) checkExperiment(ctx context.Context, e config.Experiment) {
 			}
 			counts, err := l.src.Query(ctx, g, v.Name, e.Window)
 			if err != nil {
-				slog.Error("guardrail query failed", "flag", e.Flag, "guardrail", g.Name, "variant", v.Name, "error", err)
+				l.queryFailed(e, g, v.Name, err)
 				continue
 			}
-			l.evaluate(ctx, e, g, v, control, counts, st)
+			if l.evaluate(ctx, e, g, v, control, counts, st) {
+				// The variant is gone (and `variants` is now stale): stop here instead of
+				// pulling it a second time on another guardrail. Cooldown covers every
+				// (variant, guardrail) of this experiment, as the next ticks will skip.
+				until := l.now().Add(e.Cooldown)
+				for _, pv := range variants {
+					for _, pg := range e.Guardrails {
+						k := pv.Name + "/" + pg.Name
+						s := st[k]
+						s.CooldownUntil = until
+						st[k] = s
+					}
+				}
+				return
+			}
 		}
 	}
 }
 
+// queryFailed logs and audits a guardrail whose query failed; the check for it is skipped, not guessed.
+func (l *loop) queryFailed(e config.Experiment, g config.Guardrail, variant string, err error) {
+	slog.Error("guardrail query failed", "flag", e.Flag, "guardrail", g.Name, "variant", variant, "error", err)
+	l.audit(notify.Entry{
+		Time: l.now().UTC(), Experiment: e.Flag, Flag: e.Flag, Variant: variant, Guardrail: g.Name,
+		Mode: e.Mode, Action: "error", Reason: "guardrail query failed, check skipped", Error: err.Error(),
+	})
+}
+
+// evaluate runs one (variant, guardrail) check and acts on a breach. It reports whether the variant was pulled.
 func (l *loop) evaluate(ctx context.Context, e config.Experiment, g config.Guardrail, v flagsmith.Variant,
-	control, counts decide.Counts, st decideStates) {
+	control, counts decide.Counts, st decideStates) bool {
 	key := v.Name + "/" + g.Name
 	now := l.now()
 	d, next := decide.Evaluate(e.Params(), control, counts, st[key], now, l.rng)
 	st[key] = next
+	// Name the guardrail in every reason, so the audit log / webhook say WHICH metric breached.
+	d.Reason = g.Name + ": " + d.Reason
 
 	entry := notify.Entry{
 		Time: now.UTC(), Experiment: e.Flag, Flag: e.Flag, Variant: v.Name, Guardrail: g.Name,
@@ -116,7 +144,7 @@ func (l *loop) evaluate(ctx context.Context, e config.Experiment, g config.Guard
 
 	if d.Action != decide.ActionBreach {
 		l.audit(entry)
-		return
+		return false
 	}
 
 	if e.Mode != "enforce" {
@@ -124,7 +152,7 @@ func (l *loop) evaluate(ctx context.Context, e config.Experiment, g config.Guard
 		slog.Warn(entry.Message)
 		l.audit(entry)
 		l.webhook(ctx, entry)
-		return
+		return false
 	}
 
 	prev, err := l.admin.PullVariant(ctx, e.Flag, v.Name)
@@ -138,12 +166,6 @@ func (l *loop) evaluate(ctx context.Context, e config.Experiment, g config.Guard
 		entry.Message = fmt.Sprintf("PULLED variant %q of %q from %.0f%% to 0%% (%s); tagged %s",
 			v.Name, e.Flag, prev, d.Reason, compromisedTag)
 		slog.Warn(entry.Message)
-		// Cooldown applies to the whole experiment, not just this variant.
-		until := now.Add(e.Cooldown)
-		for k, s := range st {
-			s.CooldownUntil = until
-			st[k] = s
-		}
 	} else {
 		entry.Error = err.Error()
 		entry.Message = fmt.Sprintf("FAILED to pull variant %q of %q: %v", v.Name, e.Flag, err)
@@ -156,6 +178,7 @@ func (l *loop) evaluate(ctx context.Context, e config.Experiment, g config.Guard
 	}
 	l.audit(entry)
 	l.webhook(ctx, entry)
+	return entry.Pulled
 }
 
 func (l *loop) audit(e notify.Entry) {

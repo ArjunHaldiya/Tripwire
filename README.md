@@ -1,6 +1,6 @@
 # Tripwire
 
-**Flagsmith Experimentation tells you which variant wins, but results can take hours to arrive. Tripwire watches guardrail metrics per variant and pulls a variant that is hurting users within about 30 seconds, through the same Flagsmith flag that serves it.**
+**Flagsmith Experimentation tells you which variant wins, but results can take hours to arrive. Tripwire watches guardrail metrics per variant and pulls a variant that is hurting users in under a minute, through the same Flagsmith flag that serves it.**
 
 Built for the Toggle Wars hackathon (WeMakeDevs x Flagsmith), Track 3: build on open-source, **self-hosted** Flagsmith.
 
@@ -25,7 +25,7 @@ docker compose logs -f tripwire     # probability rises, breach on 2 checks in a
 
 Open the Flagsmith dashboard at <http://localhost:8000> (login `admin@tripwire.local` / `Tripwire-demo-1`): the `checkout_redesign` experiment is running, and after the pull the redesign variant is at 0% and the feature carries the `tripwire:compromised` tag.
 
-Restore after the demo: click **Heal** in the app, then `docker compose run --rm bootstrap` (puts the split back to 50/50 through the Flagsmith API) and `docker compose restart tripwire` (clears the cooldown). `scripts/reset.sh` wipes everything for a clean run.
+Restore after the demo: click **Heal** in the app, wait about a minute (the one-minute window still holds the broken requests, and restoring sooner gets the variant pulled again), then `docker compose run --rm bootstrap` (puts the split back to 50/50 through the Flagsmith API) and `docker compose restart tripwire` (clears the cooldown). `scripts/reset.sh` wipes everything for a clean run.
 
 | URL | What |
 |---|---|
@@ -62,13 +62,13 @@ Every `interval` (default 15 s), for each configured experiment:
    P(worse) = P(p_variant > p_control)      estimated by 20,000 Monte Carlo draws
    ```
 
-5. A check is a **breach** if `P(worse) >= threshold` (default 0.95), and, if `min_relative_increase` is set, the variant's rate is at least that much above control's.
-6. Act only after `consecutive_checks` breaches in a row (default 2). One noisy check never pulls a variant. A clean check resets the streak.
+5. A check is a **breach** if `P(worse) >= threshold` (default 0.999), and, if `min_relative_increase` is set, the variant's rate is at least that much above control's.
+6. Act only after `consecutive_checks` breaches in a row (default 3). One noisy check never pulls a variant. A clean check resets the streak.
 7. On breach:
    - `dry_run`: log, audit and webhook only.
    - `enforce`: set the variant to 0% in Flagsmith (control absorbs its traffic), tag the feature `tripwire:compromised`, write the audit log, post the webhook, and start `cooldown`.
 
-Because it compares the variant against control **in the same window**, a shared outage (both arms failing equally) gives `P(worse)` of about 0.5 and nothing is pulled. That is the whole reason for per-variant comparison instead of an absolute error threshold. This case is unit-tested in `tripwire/internal/decide`.
+Because it compares the variant against control **in the same window**, a shared outage (both arms failing equally) gives `P(worse)` of about 0.5, so with the default threshold a pull is very unlikely (1.8% per hour in the backtest below, 0% with `min_relative_increase: 0.5`). That is the whole reason for per-variant comparison instead of an absolute error threshold. This case is unit-tested in `tripwire/internal/decide`.
 
 Every decision is appended to `audit.jsonl` (one line per variant per check) with the counts, rates, probability, threshold, streak and action used.
 
@@ -89,8 +89,8 @@ experiments:
     mode: enforce                             # or dry_run (default if omitted)
     window: 1m
     min_samples_per_variant: 200
-    threshold: 0.95
-    consecutive_checks: 2
+    threshold: 0.999
+    consecutive_checks: 3
     cooldown: 10m
     # min_relative_increase: 0.5              # optional
     guardrails:
@@ -99,13 +99,33 @@ experiments:
         prometheus_url: http://prometheus:9090
         errors: sum(increase(app_errors_total{variant="$variant"}[$window]))
         total: sum(increase(app_requests_total{variant="$variant"}[$window]))
+      # A second guardrail with the same errors/total contract: an "error" is a request slower
+      # than 500 ms (histogram _count minus the le="0.5" bucket; le must match a bucket boundary).
+      - name: slow_requests
+        source: prometheus
+        prometheus_url: http://prometheus:9090
+        errors: sum(increase(app_request_duration_seconds_count{variant="$variant"}[$window])) - sum(increase(app_request_duration_seconds_bucket{variant="$variant",le="0.5"}[$window]))
+        total: sum(increase(app_request_duration_seconds_count{variant="$variant"}[$window]))
 ```
+
+Each guardrail keeps its own streak, and a breach on **any** of them pulls the variant. The audit log and webhook name the guardrail that breached. Demo: click "Inject latency into redesign" (or `curl -XPOST 'localhost:3001/admin/inject?variant=redesign&delay_ms=800'`); with zero errors, Tripwire pulls redesign through `slow_requests`.
 
 Unknown keys are rejected, so a typo fails loudly. The demo uses a 1 minute window for speed; for a real service use something like 5 minutes and a higher sample minimum. To reuse Tripwire, point `flag`, `control` and the two PromQL queries at your own flag and metrics.
 
 ### Webhook
 
 Set `TRIPWIRE_WEBHOOK_URL` in your git-ignored `.env` (a Slack or Discord webhook; Tripwire posts JSON with both `text` and `content` fields). It overrides `webhook_url` and keeps the URL out of git.
+
+### How often does it pull a healthy variant?
+
+`tripwire simulate` replays the **real** decision code (`decide.Evaluate`) on simulated traffic, with no Flagsmith needed (`docker compose exec tripwire /app/tripwire simulate`, or `go run ./cmd/tripwire simulate` in `tripwire/`). Tripwire re-checks a sliding window every 15 s, so a loose threshold is effectively a repeated significance test and will eventually fire on noise. That is why the defaults are `threshold: 0.999` and `consecutive_checks: 3`, not the more common 0.95 and 2. Backtest (1 hour, 2% base error rate, 20 req/s, 2000 runs per scenario):
+
+| settings | healthy variant pulled within 1 h | shared outage (both 40%) pulled | 1% to 20% regression: median time to pull |
+|---|---|---|---|
+| threshold 0.95, 2 checks | 94.8% | 95.3% | 30 s |
+| **threshold 0.999, 3 checks (default)** | **1.0%** | **1.8%** | **45 s** |
+
+`tripwire simulate -sweep` prints the full threshold by checks grid. Model assumptions: independent errors at constant rates and Poisson traffic, so treat the false-pull figures as a lower bound for burstier real traffic. For lower false pulls on a shared outage, add `min_relative_increase: 0.5`.
 
 ## Safety
 

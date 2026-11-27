@@ -30,6 +30,7 @@ export function renderIndex() {
       <h1>Tripwire demo app</h1>
       <p>Flag <code>checkout_redesign</code>. See <a href="/checkout">/checkout</a> (use <code>?user=ID</code> for a fixed identity).</p>
       <p><button id="inject" style="font-size:18px;padding:10px 20px;background:#dc2626;color:#fff;border:0;border-radius:6px">Inject errors into redesign</button>
+         <button id="slow" style="font-size:18px;padding:10px 20px;background:#d97706;color:#fff;border:0;border-radius:6px">Inject latency into redesign</button>
          <button id="heal" style="font-size:18px;padding:10px 20px;border-radius:6px">Heal</button></p>
       <pre id="state" style="background:#f3f4f6;padding:16px;border-radius:6px">loading...</pre>
     </div>
@@ -38,10 +39,12 @@ export function renderIndex() {
         const s = await (await fetch('/admin/state')).json();
         document.getElementById('state').textContent =
           'injected error rate: control=' + s.injected.control + '  redesign=' + s.injected.redesign +
+          '\\ninjected delay (ms): control=' + s.latency.control.delay_ms + '  redesign=' + s.latency.redesign.delay_ms +
           '\\nlast ' + s.recent_window + ' checkouts: control=' + s.recent.control + '  redesign=' + s.recent.redesign;
       }
       const post = (u) => fetch(u, { method: 'POST' }).then(refresh);
       document.getElementById('inject').onclick = () => post('/admin/inject?variant=redesign&rate=0.4');
+      document.getElementById('slow').onclick = () => post('/admin/inject?variant=redesign&delay_ms=800');
       document.getElementById('heal').onclick = () => post('/admin/heal');
       refresh(); setInterval(refresh, 2000);
     </script>`);

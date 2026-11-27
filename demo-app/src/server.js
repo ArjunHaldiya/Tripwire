@@ -5,10 +5,13 @@
  *                             sets X-Variant, counts metrics, optionally fails (injected errors),
  *                             and records a Flagsmith exposure event.
  *  - POST /purchase?user=ID   records a `purchase` conversion event (what the experiment measures).
- *  - POST /admin/inject?variant=redesign&rate=0.4 | POST /admin/heal | GET /admin/state
- *                             inject / clear a server-side error rate per variant (for the demo).
+ *  - POST /admin/inject?variant=redesign&rate=0.4            inject a server-side error rate (HTTP 500s)
+ *    POST /admin/inject?variant=redesign&delay_ms=800&delay_rate=1
+ *                                                            inject latency: delay that fraction (default 1)
+ *                                                            of the variant's /checkout requests
+ *    POST /admin/heal (clears both) | GET /admin/state       (for the demo)
  *  - GET  /metrics            Prometheus: app_requests_total{variant}, app_errors_total{variant},
- *                             app_purchases_total{variant}
+ *                             app_purchases_total{variant}, app_request_duration_seconds{variant} (histogram)
  *  - GET  /                   control panel page, GET /healthz liveness.
  *
  * Flagsmith usage: the official Node SDK (@flagsmith/nodejs) in REMOTE evaluation mode, because only
@@ -114,12 +117,22 @@ const purchases = mk('app_purchases_total', 'Purchase conversions by variant');
 // Pre-initialise both label values so the series exist (at 0) before the first request.
 for (const v of VARIANTS) for (const c of [requests, errors, purchases]) c.inc({ variant: v }, 0);
 
-// --- Demo state: injected error rates and a ring buffer of recent variants -------------------
+// Latency of /checkout (200s and 500s alike). Tripwire's slow_requests guardrail counts requests over
+// 0.5s, so 0.5 must stay a bucket boundary.
+const duration = new client.Histogram({
+  name: 'app_request_duration_seconds', help: 'Checkout request duration by variant',
+  labelNames: ['variant'], buckets: [0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5], registers: [registry],
+});
+for (const v of VARIANTS) duration.zero({ variant: v });
+
+// --- Demo state: injected error rates / delays and a ring buffer of recent variants ----------
 const injected = { control: 0, redesign: 0 };
+const delays = { control: { delay_ms: 0, rate: 1 }, redesign: { delay_ms: 0, rate: 1 } };
 const recent = []; // last 200 checkout variants, for the control panel
 const remember = (variant) => { recent.push(variant); if (recent.length > 200) recent.shift(); };
 const state = () => ({
   injected,
+  latency: delays,
   recent: Object.fromEntries(VARIANTS.map((v) => [v, recent.filter((x) => x === v).length])),
   recent_window: recent.length,
 });
@@ -145,15 +158,22 @@ app.get('/metrics', async (_req, res) => {
 });
 
 app.get('/checkout', async (req, res) => {
+  const t0 = process.hrtime.bigint();
   const user = identityOf(req, res);
   const { variant, flag } = await evaluate(user);
   res.setHeader('X-Variant', variant);
   requests.inc({ variant });
   remember(variant);
 
+  // Injected latency: this fraction of the variant's requests is held for delay_ms before answering.
+  const d = delays[variant];
+  if (d.delay_ms > 0 && Math.random() < d.rate) await new Promise((r) => setTimeout(r, d.delay_ms));
+  const observe = () => duration.observe({ variant }, Number(process.hrtime.bigint() - t0) / 1e9);
+
   // Injected failure: with probability `rate`, this variant returns a 500.
   if (Math.random() < injected[variant]) {
     errors.inc({ variant });
+    observe();
     return res.status(500).send('Internal error (injected)');
   }
 
@@ -167,6 +187,7 @@ app.get('/checkout', async (req, res) => {
       metadata: { experiment_id: flag.experiment.id },
     });
   }
+  observe();
   res.send(renderCheckout(variant, user));
 });
 
@@ -184,19 +205,29 @@ app.get('/admin/state', (_req, res) => res.json(state()));
 
 app.post('/admin/inject', (req, res) => {
   const variant = String(req.query.variant || 'redesign');
-  const rate = Number(req.query.rate ?? 0.4);
-  if (!VARIANTS.includes(variant) || !(rate >= 0 && rate <= 1)) {
-    return res.status(400).json({ error: 'need variant=control|redesign and rate in [0,1]' });
+  const q = req.query;
+  if (!VARIANTS.includes(variant)) return res.status(400).json({ error: 'need variant=control|redesign' });
+  if (q.delay_ms !== undefined) {
+    // Latency injection (errors untouched unless `rate` is also given).
+    const delayMs = Number(q.delay_ms), delayRate = Number(q.delay_rate ?? 1);
+    if (!(delayMs >= 0 && delayMs <= 10000 && delayRate >= 0 && delayRate <= 1)) {
+      return res.status(400).json({ error: 'need delay_ms in [0,10000] and delay_rate in [0,1]' });
+    }
+    delays[variant] = { delay_ms: delayMs, rate: delayRate };
+    console.log(`inject: ${variant} delay -> ${delayMs}ms on ${delayRate} of requests`);
   }
-  injected[variant] = rate;
-  console.log(`inject: ${variant} error rate -> ${rate}`);
+  if (q.rate !== undefined || q.delay_ms === undefined) {
+    const rate = Number(q.rate ?? 0.4);
+    if (!(rate >= 0 && rate <= 1)) return res.status(400).json({ error: 'need rate in [0,1]' });
+    injected[variant] = rate;
+    console.log(`inject: ${variant} error rate -> ${rate}`);
+  }
   res.json(state());
 });
 
 app.post('/admin/heal', (_req, res) => {
-  injected.control = 0;
-  injected.redesign = 0;
-  console.log('heal: all injected error rates cleared');
+  for (const v of VARIANTS) { injected[v] = 0; delays[v] = { delay_ms: 0, rate: 1 }; }
+  console.log('heal: all injected error rates and delays cleared');
   res.json(state());
 });
 

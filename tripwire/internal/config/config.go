@@ -96,7 +96,8 @@ type rawGuardrail struct {
 }
 
 // Load reads path, applies defaults (dry_run, window 2m, 200 samples, threshold
-// 0.95, 2 consecutive checks, cooldown 10m, interval 15s) and validates.
+// 0.999, 3 consecutive checks, cooldown 10m, interval 15s) and validates. 0.95 x 2 false-pulls a
+// healthy variant most hours (see `tripwire simulate`), so the defaults are stricter.
 func Load(path string) (*Config, error) {
 	b, err := os.ReadFile(path)
 	if err != nil {
@@ -138,7 +139,7 @@ func Load(path string) (*Config, error) {
 func buildExperiment(re rawExperiment) (Experiment, error) {
 	e := Experiment{
 		Flag: re.Flag, Control: re.Control, Mode: re.Mode,
-		MinSamplesPerVariant: 200, Threshold: 0.95, ConsecutiveChecks: 2,
+		MinSamplesPerVariant: 200, Threshold: 0.999, ConsecutiveChecks: 3,
 		MinRelativeIncrease: re.MinRelativeIncrease,
 	}
 	if e.Mode == "" {

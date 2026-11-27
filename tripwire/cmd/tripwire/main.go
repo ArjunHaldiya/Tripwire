@@ -3,6 +3,7 @@
 //
 //	tripwire [-config tripwire.yaml]                       run the watch loop
 //	tripwire [-config tripwire.yaml] restore FLAG VARIANT PCT   manually undo a pull
+//	tripwire simulate [-sweep] [-json] ...                 offline backtest of the decision rule
 package main
 
 import (
@@ -31,6 +32,14 @@ func main() {
 	flag.Parse()
 	slog.SetDefault(slog.New(slog.NewTextHandler(os.Stdout, &slog.HandlerOptions{Level: slog.LevelInfo})))
 
+	// `tripwire simulate` is an offline backtest: it needs no config or secrets.
+	if args := flag.Args(); len(args) > 0 && args[0] == "simulate" {
+		if err := runSimulate(args[1:], os.Stdout); err != nil {
+			fmt.Fprintln(os.Stderr, "simulate:", err)
+			os.Exit(1)
+		}
+		return
+	}
 	if err := run(*cfgPath, flag.Args()); err != nil {
 		slog.Error("tripwire exiting", "error", err)
 		os.Exit(1)
