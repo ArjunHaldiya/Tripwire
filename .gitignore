@@ -7,3 +7,6 @@ node_modules/
 tripwire/tripwire
 tripwire/bin/
 coverage/
+
+# e2e scratch (dry-run config copy, failure logs)
+.e2e/

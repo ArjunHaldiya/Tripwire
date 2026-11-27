@@ -1,5 +1,7 @@
 # Tripwire
 
+[![CI](https://github.com/ArjunHaldiya/Tripwire/actions/workflows/ci.yml/badge.svg)](https://github.com/ArjunHaldiya/Tripwire/actions/workflows/ci.yml)
+
 **Flagsmith Experimentation tells you which variant wins, but results can take hours to arrive. Tripwire watches guardrail metrics per variant and pulls a variant that is hurting users in under a minute, through the same Flagsmith flag that serves it.**
 
 Built for the Toggle Wars hackathon (WeMakeDevs x Flagsmith), Track 3: build on open-source, **self-hosted** Flagsmith.
@@ -133,6 +135,10 @@ Set `TRIPWIRE_WEBHOOK_URL` in your git-ignored `.env` (a Slack or Discord webhoo
 - `dry_run` mode and the `tripwire_enabled` kill switch (a Flagsmith flag, so you can flip it from the dashboard) let you adopt it gradually.
 - Fails safe: if Flagsmith or Prometheus is unreachable, Tripwire does nothing.
 - `cooldown` stops it from fighting a human who is restoring a variant. Restore manually: `docker compose exec tripwire /app/tripwire restore checkout_redesign redesign 50`.
+
+## End-to-end test
+
+`bash scripts/e2e.sh` starts an isolated copy of the stack (project `tripwire-e2e`, ports 8200/3201/9290), breaks a variant for real, and checks that Tripwire pulls it, does **not** pull on a shared outage or with the kill switch off, and only logs in dry run (about 10 minutes). `bash scripts/e2e.sh --quick` runs only the stack sanity check and the pull (about 3 minutes). `KEEP=1` leaves the stack running. CI runs the same script on every push.
 
 ## Architecture
 

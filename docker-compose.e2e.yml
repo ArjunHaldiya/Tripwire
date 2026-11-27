@@ -1,0 +1,7 @@
+# Override used only by scripts/e2e.sh (always passed as: -f docker-compose.yml -f docker-compose.e2e.yml).
+# It lets the test swap Tripwire's config (e.g. a dry_run copy) without touching tripwire.yaml.
+# TRIPWIRE_CONFIG defaults to the real file, so with no env var this changes nothing.
+services:
+  tripwire:
+    volumes:
+      - ${TRIPWIRE_CONFIG:-./tripwire.yaml}:/app/tripwire.yaml:ro

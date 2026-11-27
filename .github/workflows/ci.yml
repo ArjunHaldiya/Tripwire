@@ -1,0 +1,58 @@
+# CI: unit tests + syntax checks, then the real end-to-end proof (scripts/e2e.sh) on a fresh stack.
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  go:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: tripwire
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: tripwire/go.mod
+      - name: gofmt (must print nothing)
+        run: test -z "$(gofmt -l .)" || { gofmt -l .; exit 1; }
+      - run: go vet ./...
+      - run: go test ./... -race
+
+  demo-app:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 20
+      - name: demo-app install + syntax check
+        working-directory: demo-app
+        run: |
+          npm ci
+          node --check src/server.js
+          node --check src/pages.js
+      - name: traffic generator syntax check
+        run: node --check traffic/src/traffic.js
+
+  e2e:
+    needs: go
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v4
+      # Builds and starts its own isolated stack, breaks a variant, and asserts Tripwire's behaviour.
+      - run: bash scripts/e2e.sh
+      # e2e.sh writes the full `docker compose logs` here when a step fails (before it tears the stack down).
+      - name: upload compose logs
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: e2e-compose-logs
+          path: .e2e/
+          include-hidden-files: true   # .e2e starts with a dot
+          if-no-files-found: ignore
