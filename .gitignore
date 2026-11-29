@@ -10,3 +10,7 @@ coverage/
 
 # e2e scratch (dry-run config copy, failure logs)
 .e2e/
+
+# Working documents (build brief and submission kit); kept locally, not part of the published repo
+CLAUDE.md
+SUBMISSION.md

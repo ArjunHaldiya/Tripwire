@@ -135,6 +135,8 @@ func (l *loop) evaluate(ctx context.Context, e config.Experiment, g config.Guard
 		ControlErrors: d.Control.Errors, ControlTotal: d.Control.Total,
 		VariantErrors: d.Variant.Errors, VariantTotal: d.Variant.Total,
 		ControlRate: d.ControlRate, VariantRate: d.VariantRate,
+		Control: e.Control, WindowSeconds: int(e.Window.Seconds()),
+		IntervalSeconds: int(l.cfg.Interval.Seconds()), ConsecutiveChecks: e.ConsecutiveChecks,
 	}
 	// The demo log line: watch probability climb after "Inject errors".
 	slog.Info("check", "flag", e.Flag, "variant", v.Name, "guardrail", g.Name, "action", d.Action,
@@ -163,6 +165,7 @@ func (l *loop) evaluate(ctx context.Context, e config.Experiment, g config.Guard
 			entry.Error = "tag failed: " + terr.Error()
 		}
 		entry.Pulled = true
+		entry.PreviousAllocation = prev
 		entry.Message = fmt.Sprintf("PULLED variant %q of %q from %.0f%% to 0%% (%s); tagged %s",
 			v.Name, e.Flag, prev, d.Reason, compromisedTag)
 		slog.Warn(entry.Message)

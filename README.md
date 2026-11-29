@@ -6,8 +6,15 @@
 
 Built for the Toggle Wars hackathon (WeMakeDevs x Flagsmith), Track 3: build on open-source, **self-hosted** Flagsmith.
 
-<!-- TODO: replace with the demo GIF: assets/demo.gif -->
-![demo gif placeholder](assets/demo.gif)
+**Demo video (under 3 minutes):** see the link in the submission. **Run it yourself in one command:** [Quickstart](#quickstart).
+
+## The 60-second version
+
+- **The problem.** You split users between two versions of a feature with a Flagsmith multivariate flag and run an experiment on it. Flagsmith's experiment results can take hours to appear. If one variant starts failing, real users keep hitting it until a person notices.
+- **The idea.** Every 15 seconds Tripwire compares each variant's health (error rate, share of slow requests) against the control's, **over the same time window**. If a variant is clearly worse, Tripwire sets it to 0% through Flagsmith's own API, so its users are served the control. The whole thing takes under a minute.
+- **Why per variant.** Deployment rollback tools (Flagger, Argo Rollouts) compare a canary deployment with the stable one. Flag variants run inside the same deployment, so those tools cannot tell a broken variant from a healthy one.
+- **Why it is safe to trust.** It never pulls on one noisy sample (a probability threshold plus several checks in a row), it does nothing when control fails too (a shared outage), and it has a dry-run mode and a kill switch that is itself a Flagsmith flag. A backtest of the real decision code measures how often it wrongly pulls a healthy variant (see [How often does it pull a healthy variant?](#how-often-does-it-pull-a-healthy-variant)).
+- **What is in this repo.** The Go service (`tripwire/`), a demo shop that uses the flag (`demo-app/`), a load generator (`traffic/`), a script that builds the whole Flagsmith setup through its API (`scripts/bootstrap.sh`), and an end-to-end test that runs in CI.
 
 ## Quickstart
 
@@ -15,14 +22,14 @@ Needs Docker (Docker Desktop or OrbStack). Everything runs on arm64 and amd64. N
 
 ```bash
 git clone https://github.com/ArjunHaldiya/Tripwire.git && cd Tripwire
-docker compose up -d --build        # Flagsmith + Postgres + demo app + traffic + Prometheus + Tripwire (about a minute with images cached)
+docker compose up -d --build        # Flagsmith + Postgres + demo app + traffic + Prometheus + Tripwire. About a minute with images cached; the first run also downloads and builds images, so allow a few minutes
 open http://localhost:3001          # the demo app: click "Inject errors into redesign"
 ```
 
 Then watch Tripwire work:
 
 ```bash
-docker compose logs -f tripwire     # probability rises, breach on 2 checks in a row, variant pulled
+docker compose logs -f tripwire     # probability rises, breach on 3 checks in a row, variant pulled
 ```
 
 Open the Flagsmith dashboard at <http://localhost:8000> (login `admin@tripwire.local` / `Tripwire-demo-1`): the `checkout_redesign` experiment is running, and after the pull the redesign variant is at 0% and the feature carries the `tripwire:compromised` tag.
@@ -36,6 +43,25 @@ Restore after the demo: click **Heal** in the app, wait about a minute (the one-
 | <http://localhost:9090> | Prometheus |
 
 Ports can be changed with `DEMO_APP_PORT`, `FLAGSMITH_PORT`, `PROMETHEUS_PORT` (see `.env.example`).
+
+### What you will see
+
+| Step | You do | What happens |
+|---|---|---|
+| 1 | `docker compose up -d --build` | Flagsmith starts and `bootstrap` creates the project, flag `checkout_redesign` (50/50 control/redesign), the `purchase` metric, a running experiment and the `tripwire_enabled` kill switch. The traffic generator starts about 20 requests per second. |
+| 2 | `docker compose logs -f tripwire` | One line per check, e.g. `variant=redesign guardrail=error_rate action=none p_worse=0.50 ... streak=0`. With both variants healthy, `p_worse` stays around 0.5. |
+| 3 | Open <http://localhost:3001> and click **Inject errors into redesign** (or `curl -XPOST 'localhost:3001/admin/inject?variant=redesign&rate=0.4'`) | The redesign variant now fails 40% of its requests. In the Tripwire log `p_worse` jumps to about 1.0 and you see `action=breach_pending streak=1`, then `2`, then `action=breach streak=3` followed by a `PULLED` line. Typically 40 to 60 seconds, up to about 90 depending on where the next check lands. |
+| 4 | Open the Flagsmith dashboard (<http://localhost:8000>) | The experiment's rollout shows `redesign` at 0% and the feature `checkout_redesign` carries the `tripwire:compromised` tag. Users are all served `control`. |
+| 5 | (optional) Set `TRIPWIRE_WEBHOOK_URL` in `.env` | A Discord or Slack message explains the decision (see [Webhook](#webhook)). |
+
+Try the safety cases (the first three are asserted by `scripts/e2e.sh` on every push):
+
+| Case | How | Expected |
+|---|---|---|
+| Shared outage | Inject errors into **both** variants: `curl -XPOST 'localhost:3001/admin/inject?variant=control&rate=0.4'` and the same with `variant=redesign` | Neither is worse than the other, so nothing is pulled (the backtest puts a wrong pull in a long shared outage at about 1.8% per hour). |
+| Kill switch | In the Flagsmith dashboard turn the `tripwire_enabled` flag off, then inject errors | The log says `kill switch off, skipping` and nothing is pulled. |
+| Dry run | Set `mode: dry_run` in `tripwire.yaml`, `docker compose restart tripwire`, then inject errors | The breach is logged and sent to the webhook, and the flag is not changed. |
+| Slow variant | Click **Inject latency into redesign** | With no errors at all, the `slow_requests` guardrail pulls the variant. |
 
 ## Why this is new
 
@@ -116,7 +142,9 @@ Unknown keys are rejected, so a typo fails loudly. The demo uses a 1 minute wind
 
 ### Webhook
 
-Set `TRIPWIRE_WEBHOOK_URL` in your git-ignored `.env` (a Slack or Discord webhook; Tripwire posts JSON with both `text` and `content` fields). It overrides `webhook_url` and keeps the URL out of git.
+Set `TRIPWIRE_WEBHOOK_URL` in your git-ignored `.env` (a Slack or Discord webhook). It overrides `webhook_url` and keeps the URL out of git.
+
+The message is written as an incident notice, so a reader can follow it without opening the logs. Discord shows a card with: what happened ("Variant withdrawn: checkout_redesign / redesign"), the decision (allocation 50% → 0%), an evidence table (requests, errors and rate for control and variant), why Tripwire acted (probability, threshold, consecutive checks, check interval and window), the actions taken as a checklist, and numbered next steps including the exact undo command. Slack gets the same content as plain text. A dry run and a failed pull use different wording and an amber colour. The raw numbers are also in the `entry` field of the JSON and in `audit.jsonl`.
 
 ### How often does it pull a healthy variant?
 
@@ -177,9 +205,35 @@ Notes on what we learned (more in `NOTES.md`, including a feedback section): onc
 
 ## Track 1: long-running experiment
 
-<!-- TODO: fill in after the run: hypothesis, variants, split, metric, results screenshots from Flagsmith's Experimentation UI, and explanation. -->
+**Hypothesis.** The redesigned checkout lifts the purchase rate from 10% to 13%.
 
-Hypothesis: the redesigned checkout lifts the purchase rate from 10% to 13%. Variants `control` and `redesign`, 50/50 split, metric `purchase` from real SDK events. Traffic is simulated with a known true effect. It runs in a separate Compose project with Tripwire off (no errors are ever injected):
+**Setup.**
+- **Variants:** `control` (current checkout) and `redesign` (new checkout), served by the multivariate flag `checkout_redesign`.
+- **Traffic split:** 50/50 per identity, assigned by Flagsmith.
+- **Metric:** `purchase`, a conversion event sent by the Node SDK to Flagsmith's events API (primary metric, expected direction: up).
+- **Traffic:** simulated, with a known true effect (control converts 10%, redesign 13%), so we can check that Flagsmith finds it. 15 requests per second over 50,000 distinct identities.
+- **Isolation:** it ran in a separate Compose project (`tripwire-track1`, Flagsmith on port 8100) with Tripwire off and no injected errors, so Tripwire's demo cannot contaminate it.
+
+**Results** (Flagsmith Experimentation tab, started 26 Nov 2026, results computed 28 Nov 2026):
+
+| | Exposures | Purchases | Conversion |
+|---|---|---|---|
+| control | 24,832 | 2,492 | 10.0% |
+| redesign | 25,150 | 3,265 | 13.0% |
+
+- **Lift:** redesign converts **+29.4%** relative to control (95% credible interval 23.0% to 35.7%).
+- **Win probability:** redesign above 99%, control below 1%. Flagsmith reports "Winner Probability Confirmed".
+- **Split check:** the sample-ratio test gives p = 0.15, so the 50/50 split is healthy and the comparison is not distorted by uneven assignment.
+
+![Results: hypothesis, rollout, winner probability above 99%, lift +29.4%](assets/results.png)
+![Analysis: lift +29.4%, credible interval 23.0% to 35.7%](assets/analysis.png)
+![Exposures: enrollment over time](assets/exposure.png)
+
+**Explanation.** The result matches the effect we built into the traffic: 10.0% against 13.0% is exactly the planned gap, and the measured relative lift (+29.4%) is the same thing expressed as a percentage of control's rate (13 / 10 = +30%). That the planted effect comes back out of the Experimentation UI shows the whole path works: SDK exposure and purchase events, the Flagsmith database warehouse, and the results computation. Because the traffic is simulated, this validates the pipeline, not the redesign itself.
+
+Two things we learned about Experimentation on self-hosted Flagsmith 2.295.2: results are computed only when `POST /experiments/{id}/results/refresh/` is called (the dashboard's Refresh button; limited to once per 5 minutes), and with the Flagsmith database warehouse the first results appeared within seconds of a refresh, not hours.
+
+To reproduce it:
 
 ```bash
 scripts/track1.sh up         # Flagsmith on :8100, demo app on :3101, 15 RPS over 50,000 identities
@@ -188,20 +242,27 @@ scripts/track1.sh refresh    # ask Flagsmith to compute results (it rate-limits 
 scripts/track1.sh results    # print the stored results
 ```
 
-Results are computed only when `POST /experiments/{id}/results/refresh/` is called; the dashboard's Experimentation tab at <http://localhost:8100> shows them. In our run, with the Flagsmith-database warehouse, the first results appeared within seconds of a refresh, not hours.
+Then open <http://localhost:8100> (same login) and go to Experiments.
 
 ## Track 3: self-hosted Flagsmith, reusable
 
-- **How Flagsmith runs:** Docker Compose, pinned release tag, Postgres, task processor, Experimentation on with the Flagsmith database warehouse.
-- **What we built around it:** a variant-level guardrail service in Go that acts through Flagsmith's own Admin API, plus a demo app, load generator and bootstrap script.
-- **How another developer reuses it:** clone, `docker compose up -d --build`, working demo with no manual steps. To protect your own flag, edit `tripwire.yaml` (flag name, control variant, your two PromQL queries) and set `FLAGSMITH_ENV_KEY` and `FLAGSMITH_ADMIN_TOKEN` for your instance.
+- **How Flagsmith runs:** Docker Compose in this repo, pinned release tag `2.295.2`, with Postgres and the task processor, Experimentation switched on with the Flagsmith database warehouse. Native arm64, no emulation. A one-shot `bootstrap` service configures it through the Admin API, so there are no dashboard clicks.
+- **What we built around it:** a variant-level guardrail service in Go that acts through Flagsmith's own Admin API and reads its kill switch with the Flagsmith Go SDK; a demo app that uses the Flagsmith Node SDK for flags, exposures and conversions; a load generator; an idempotent bootstrap script; a decision simulator; and an end-to-end test that runs in CI.
+- **How another developer reuses it:**
+  - *Try it:* clone, `docker compose up -d --build`, and open the demo (see [Quickstart](#quickstart)).
+  - *Protect your own flag:* the multivariate flag needs to be served by a self-hosted Flagsmith (tested on 2.295.2) and your app must expose a per-variant error counter and request counter to Prometheus. Then edit `tripwire.yaml`: set `flag`, `control`, `flagsmith.api_url`, `prometheus_url` and the two PromQL queries (`$variant` and `$window` are filled in by Tripwire), and give the container `FLAGSMITH_ENV_KEY` (the environment key) and `FLAGSMITH_ADMIN_TOKEN` (an Admin API token). Start with `mode: dry_run` and watch the log and webhook before switching to `enforce`.
+  - *Add a signal:* a guardrail is just two numbers (`errors`, `total`) over a window. The `GuardrailSource` interface in `tripwire/internal/source` is where a new source (SQL on a warehouse, for example) plugs in.
+  - *Check your change:* `cd tripwire && go test -race ./...` (unit tests), `bash scripts/e2e.sh --quick` (real stack), `go run ./cmd/tripwire simulate -sweep` (false-pull rates for your settings).
 
 ## Limitations
 
-- The only guardrail source is Prometheus error rate. The interface (`tripwire/internal/source`) is built for more (SQL on a warehouse, latency), but only this one exists.
+- The only guardrail source is Prometheus (two guardrails ship: error rate and slow requests). The `GuardrailSource` interface is built for more, such as SQL on the events warehouse, but only Prometheus exists.
 - The demo uses the Flagsmith database warehouse, which Flagsmith describes as a trial option. Production should use ClickHouse or Databricks.
-- Experimentation is in beta and its API may change. Tripwire's pull depends on the experiment rollout endpoint in 2.295.2.
-- Restoring a pulled variant is manual by design (`restore` command or `docker compose run --rm bootstrap` for the demo).
-- Metrics come from `increase()` over a short window, so counts are slightly extrapolated; use a longer window in production.
+- Experimentation is in beta and its API may change. Tripwire's pull depends on the experiment rollout endpoint in 2.295.2 (it falls back to the feature state when no experiment is running).
+- Restoring a pulled variant is manual by design (`restore` command, or `docker compose run --rm bootstrap` for the demo). Tripwire never re-enables a variant on its own.
+- A pull compromises the running experiment's statistics. Tripwire tags the feature, but it cannot repair the experiment's data.
+- Metrics come from Prometheus `increase()` over a short window, so counts are slightly extrapolated; use a longer window in production.
+- The statistics assume independent errors at constant rates. Bursty real traffic can raise false pulls above the backtest figures; use `dry_run` first and consider `min_relative_increase`.
 - Demo credentials (`Tripwire-demo-1`, fixed environment key and admin token) are for local use only. Bootstrap sets the admin token with one SQL update because Flagsmith has no API to choose a token.
 - One Tripwire instance, one Flagsmith environment.
+- The Flagsmith Go SDK requires Go 1.25, which is newer than the Go 1.22+ we started from.
